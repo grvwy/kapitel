@@ -1,17 +1,25 @@
 #![forbid(unsafe_code)]
 use kapitel::{Config, auth};
-use std::io::Read;
+use std::io::{Read, Write};
 
 fn main() -> anyhow::Result<()> {
     rustix::process::umask(rustix::fs::Mode::RWXG | rustix::fs::Mode::RWXO);
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    if arguments.first().is_some_and(|value| value == "inspect") {
+    if matches!(
+        arguments.first().map(String::as_str),
+        Some("inspect" | "epub")
+    ) {
         use rustix::process::{Resource, Rlimit, setrlimit};
+        let memory_limit_bytes = if arguments[0] == "epub" {
+            64 * 1024 * 1024
+        } else {
+            384 * 1024 * 1024
+        };
         setrlimit(
             Resource::As,
             Rlimit {
-                current: Some(384 * 1024 * 1024),
-                maximum: Some(384 * 1024 * 1024),
+                current: Some(memory_limit_bytes),
+                maximum: Some(memory_limit_bytes),
             },
         )?;
         setrlimit(
@@ -21,14 +29,18 @@ fn main() -> anyhow::Result<()> {
                 maximum: Some(20),
             },
         )?;
-        let extension = arguments
-            .get(1)
-            .ok_or_else(|| anyhow::anyhow!("Missing format"))?;
         let file = std::fs::File::open("/proc/self/fd/0")?;
-        println!(
-            "{}",
-            serde_json::to_string(&kapitel::metadata::inspect(file, extension)?)?
-        );
+        if arguments[0] == "epub" {
+            std::io::stdout().write_all(&kapitel::epub::inspect(file, &arguments[1..])?)?;
+        } else {
+            let extension = arguments
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("Missing format"))?;
+            serde_json::to_writer(
+                std::io::stdout(),
+                &kapitel::metadata::inspect(file, extension)?,
+            )?;
+        }
         return Ok(());
     }
     tracing_subscriber::fmt()

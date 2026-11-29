@@ -1,6 +1,9 @@
 use crate::{
-    AppState, Result, ScanStatus, auth::require_admin, media::open_library_file,
-    metadata::Metadata, new_id, now,
+    AppState, Result, ScanStatus,
+    auth::require_admin,
+    media::{open_library_file, run_media_worker},
+    metadata::Metadata,
+    new_id, now,
 };
 use anyhow::{Context, ensure};
 use axum::{Json, extract::State, http::StatusCode};
@@ -10,7 +13,6 @@ use std::{
     fs,
     io::Read,
     path::Path,
-    process::Stdio,
     time::{Duration, UNIX_EPOCH},
 };
 use tower_sessions::Session;
@@ -156,36 +158,14 @@ pub fn natural_cmp(left: &str, right: &str) -> std::cmp::Ordering {
 
 async fn inspect_file(state: &AppState, observation: &FileObservation) -> anyhow::Result<Metadata> {
     let file = open_library_file(&state.config.library_directory, &observation.relative_path)?;
-    let mut child = tokio::process::Command::new(&state.config.inspector_executable)
-        .arg("inspect")
-        .arg(&observation.extension)
-        .stdin(Stdio::from(file))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()?;
-    let stdout = child.stdout.take().context("Cannot capture metadata")?;
-    let operation = async {
-        use tokio::io::AsyncReadExt;
-        let mut output = Vec::new();
-        stdout
-            .take(4 * 1024 * 1024 + 1)
-            .read_to_end(&mut output)
-            .await?;
-        ensure!(
-            output.len() <= 4 * 1024 * 1024,
-            "Metadata output exceeds its limit"
-        );
-        let status = child.wait().await?;
-        ensure!(
-            status.success(),
-            "Cannot read this file: invalid, unsupported, or exceeds metadata resource limits"
-        );
-        Ok::<Metadata, anyhow::Error>(serde_json::from_slice(&output)?)
-    };
-    tokio::time::timeout(Duration::from_secs(30), operation)
-        .await
-        .context("Metadata inspection timed out")?
+    let output = run_media_worker(
+        state,
+        file,
+        &["inspect", &observation.extension],
+        4 * 1024 * 1024,
+    )
+    .await?;
+    Ok(serde_json::from_slice(&output)?)
 }
 
 impl Scanner {

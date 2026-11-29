@@ -29,7 +29,7 @@ export class Player {
     }, { signal });
     window.addEventListener('online', () => this.flush(), { signal });
     document.addEventListener('keydown', event => {
-      if (['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(event.target.tagName) || !this.book || event.altKey || event.ctrlKey || event.metaKey) return;
+      if (document.body.dataset.view === 'reader' || ['INPUT', 'TEXTAREA', 'SELECT', 'BUTTON', 'A'].includes(event.target.tagName) || !this.book || event.altKey || event.ctrlKey || event.metaKey) return;
       if (event.code === 'Space') { event.preventDefault(); this.toggle(); }
       if (event.code === 'ArrowLeft') { event.preventDefault(); this.skip(-10); }
       if (event.code === 'ArrowRight') { event.preventDefault(); this.skip(10); }
@@ -43,7 +43,9 @@ export class Player {
       for (const [action, handler] of Object.entries(handlers)) { try { navigator.mediaSession.setActionHandler(action, handler); } catch { /* Browser does not implement this action. */ } }
     }
   }
-  setStatus(message) { document.querySelector('#sync-status').textContent = message; }
+  setStatus(message) {
+    for (const label of document.querySelectorAll('#sync-status,[data-sync]')) label.textContent = message;
+  }
   persist() {
     try { if (this.pending) localStorage.setItem(this.storageKey, JSON.stringify(this.pending)); else localStorage.removeItem(this.storageKey); }
     catch { this.notify('Local recovery is unavailable. Keep a connection until your position is saved.'); }

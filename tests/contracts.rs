@@ -10,6 +10,7 @@ use kapitel::{
     index::Scanner,
 };
 use serde_json::{Value, json};
+use std::io::Write;
 use tower::ServiceExt;
 
 struct TestApp {
@@ -154,6 +155,47 @@ impl TestApp {
         assert_eq!(status, StatusCode::OK, "{result}");
         result["playback_session_id"].as_str().unwrap().into()
     }
+    async fn add_epub(&self) {
+        let path = self.state.config.library_directory.join("book.epub");
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        for (name, bytes) in [
+            (
+                "META-INF/container.xml",
+                r#"<container><rootfiles><rootfile full-path="OEBPS/book.opf"/></rootfiles></container>"#,
+            ),
+            (
+                "OEBPS/book.opf",
+                r#"<package><manifest><item id="first" href="one.xhtml" media-type="application/xhtml+xml"/><item id="second" href="sub/two%20words.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="first"/><itemref idref="second"/></spine></package>"#,
+            ),
+            (
+                "OEBPS/one.xhtml",
+                "<html><body><h1>First chapter</h1></body></html>",
+            ),
+            (
+                "OEBPS/sub/two words.xhtml",
+                "<html><body><h1>Second chapter</h1></body></html>",
+            ),
+        ] {
+            archive
+                .start_file(name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            archive.write_all(bytes.as_bytes()).unwrap();
+        }
+        archive.finish().unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        sqlx::query("UPDATE books SET has_ebook=1 WHERE id='book'")
+            .execute(&self.state.database)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO media_files(id,book_id,fingerprint,kind,content_type,sort_order) VALUES('epub','book','epub-fingerprint','ebook','application/epub+zip',1)")
+            .execute(&self.state.database).await.unwrap();
+        sqlx::query("INSERT INTO file_locations VALUES('book.epub','epub',?,?,1,'test')")
+            .bind(metadata.len() as i64)
+            .bind(kapitel::index::modified_ns(&metadata))
+            .execute(&self.state.database)
+            .await
+            .unwrap();
+    }
     async fn save(
         &self,
         login: &Login,
@@ -163,6 +205,125 @@ impl TestApp {
     ) -> (StatusCode, Value) {
         self.request(Some(login),"PUT",&format!("/api/playback-sessions/{session}/position"),json!({"media_file_id":"part-a","sequence_number":sequence,"playback_position_seconds":position})).await
     }
+}
+
+#[tokio::test]
+async fn reading_preserves_profile_positions_and_rejects_stale_sessions() {
+    let app = TestApp::new().await;
+    app.book().await;
+    app.add_epub().await;
+    let desktop = app.login("owner").await;
+    let phone = app.login("owner").await;
+    let listener = app.login("listener").await;
+    let start = "/api/epubs/epub/reading-sessions";
+    let chapter = "/api/epubs/epub/chapters/1";
+    assert_eq!(
+        app.request(None, "GET", chapter, Value::Null).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, markup) = app
+        .request(Some(&desktop), "GET", chapter, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(markup.as_str().unwrap().contains("Second chapter"));
+    let (status, result) = app
+        .request(Some(&desktop), "POST", start, Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        result["manifest"]["chapters"],
+        json!(["OEBPS/one.xhtml", "OEBPS/sub/two words.xhtml"])
+    );
+    assert!(result["position"].is_null());
+    let first = format!(
+        "/api/reading-sessions/{}/position",
+        result["reading_session_id"].as_str().unwrap()
+    );
+    let position = json!({"chapter_index":1,"block_index":5,"text_offset":20,"sequence_number":2});
+    for _ in 0..2 {
+        assert_eq!(
+            app.request(Some(&desktop), "PUT", &first, position.clone())
+                .await
+                .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    let (_, result) = app.request(Some(&phone), "POST", start, Value::Null).await;
+    assert_eq!(result["position"]["text_offset"], 20);
+    let second = format!(
+        "/api/reading-sessions/{}/position",
+        result["reading_session_id"].as_str().unwrap()
+    );
+    let rewind = json!({"chapter_index":0,"block_index":0,"text_offset":0,"sequence_number":1});
+    assert_eq!(
+        app.request(Some(&phone), "PUT", &second, rewind.clone())
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        app.request(Some(&desktop), "PUT", &first, position.clone())
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.request(Some(&listener), "PUT", &second, rewind).await.0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        app.request(
+            Some(&phone),
+            "PUT",
+            &second,
+            json!({"chapter_index":2,"block_index":0,"text_offset":0,"sequence_number":2})
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, book) = app
+        .request(Some(&desktop), "GET", "/api/books/book", Value::Null)
+        .await;
+    assert_eq!(book["reading_positions"][0]["chapter_index"], 0);
+    assert!(book["position"].is_null());
+    let (_, book) = app
+        .request(Some(&listener), "GET", "/api/books/book", Value::Null)
+        .await;
+    assert_eq!(book["reading_positions"], json!([]));
+    let (_, recent) = app
+        .request(
+            Some(&phone),
+            "GET",
+            "/api/books?sort=recent&kind=ebook&search=Synthetic",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(recent["total"], 1, "{recent}");
+    assert_eq!(recent["books"][0]["recent_activity"], "reading");
+}
+
+#[tokio::test]
+async fn opening_a_schema_one_database_preserves_existing_playback() {
+    let app = TestApp::new().await;
+    app.book().await;
+    let login = app.login("owner").await;
+    let playback = app.start(&login).await;
+    assert_eq!(app.save(&login, &playback, 1, 25.0).await.0, StatusCode::OK);
+    sqlx::raw_sql("DROP TABLE reading_sessions; DROP TABLE reading_positions; UPDATE schema_version SET version=1;")
+        .execute(&app.state.database).await.unwrap();
+    let migrated = kapitel::initialize(app.state.config.clone()).await.unwrap();
+    let version: i64 = sqlx::query_scalar("SELECT version FROM schema_version")
+        .fetch_one(&migrated.database)
+        .await
+        .unwrap();
+    assert_eq!(version, 2);
+    let (_, book) = app
+        .request(Some(&login), "GET", "/api/books/book", Value::Null)
+        .await;
+    assert_eq!(book["position"]["playback_position_seconds"], 25.0);
+    assert_eq!(book["reading_positions"], json!([]));
+    assert_eq!(app.save(&login, &playback, 2, 12.0).await.0, StatusCode::OK);
 }
 
 #[tokio::test]

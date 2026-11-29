@@ -5,7 +5,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use std::{fs::File, path::Path as FilePath};
+use std::{fs::File, path::Path as FilePath, process::Stdio, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
 use tower_sessions::Session;
@@ -24,6 +24,55 @@ pub fn open_library_file(library: &FilePath, relative_path: &str) -> std::io::Re
         return Err(std::io::Error::other("Not a regular file"));
     }
     Ok(file)
+}
+
+pub(crate) fn open_indexed_file(
+    library: &FilePath,
+    relative_path: &str,
+    expected_length: i64,
+    expected_modified: &str,
+) -> Option<File> {
+    let file = open_library_file(library, relative_path).ok()?;
+    let metadata = file.metadata().ok()?;
+    (metadata.len() == expected_length as u64
+        && crate::index::modified_ns(&metadata) == expected_modified)
+        .then_some(file)
+}
+
+pub(crate) async fn run_media_worker(
+    state: &AppState,
+    file: File,
+    arguments: &[&str],
+    output_limit_bytes: u64,
+) -> anyhow::Result<Vec<u8>> {
+    use anyhow::{Context, ensure};
+    let mut child = tokio::process::Command::new(&state.config.inspector_executable)
+        .args(arguments)
+        .stdin(Stdio::from(file))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()?;
+    let stdout = child.stdout.take().context("Cannot capture media output")?;
+    let operation = async {
+        let mut output = Vec::new();
+        stdout
+            .take(output_limit_bytes + 1)
+            .read_to_end(&mut output)
+            .await?;
+        ensure!(
+            output.len() as u64 <= output_limit_bytes,
+            "Media output exceeds its limit"
+        );
+        ensure!(
+            child.wait().await?.success(),
+            "Cannot read this file: invalid, unsupported, or exceeds resource limits"
+        );
+        Ok(output)
+    };
+    tokio::time::timeout(Duration::from_secs(30), operation)
+        .await
+        .context("Media inspection timed out")?
 }
 
 pub fn byte_range(value: &str, length: u64) -> Option<(u64, u64)> {
@@ -57,14 +106,14 @@ pub async fn serve(
         .bind(media_file_id).fetch_all(&state.database).await?;
     let mut selected = None;
     for (relative_path, expected_length, expected_modified, content_type, kind) in locations {
-        if let Ok(file) = open_library_file(&state.config.library_directory, &relative_path)
-            && let Ok(metadata) = file.metadata()
-        {
-            let modified = crate::index::modified_ns(&metadata);
-            if metadata.len() == expected_length as u64 && modified == expected_modified {
-                selected = Some((file, content_type, kind));
-                break;
-            }
+        if let Some(file) = open_indexed_file(
+            &state.config.library_directory,
+            &relative_path,
+            expected_length,
+            &expected_modified,
+        ) {
+            selected = Some((file, content_type, kind));
+            break;
         }
     }
     let (file, content_type, kind) = selected.ok_or_else(AppError::missing)?;

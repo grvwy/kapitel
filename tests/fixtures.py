@@ -1,4 +1,5 @@
 """Generate original synthetic media. No private or copyrighted books are used."""
+import base64
 import os
 from pathlib import Path
 import subprocess
@@ -34,8 +35,22 @@ for number, (title, author) in enumerate([
     with zipfile.ZipFile(folder / "book.epub", "w") as archive:
         archive.writestr("mimetype", "application/epub+zip")
         archive.writestr("META-INF/container.xml", '<container><rootfiles><rootfile full-path="OEBPS/content.opf"/></rootfiles></container>')
-        archive.writestr("OEBPS/content.opf", f'<package><metadata><title>{title}</title><creator>{author}</creator><date>2026</date></metadata><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="chapter"/></spine></package>')
-        archive.writestr("OEBPS/chapter.xhtml", f'<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>{title}</h1><p>Original synthetic test fixture {number}.</p></body></html>')
+        extra_manifest = ('<item id="second" href="text/second%20chapter.xhtml" media-type="application/xhtml+xml"/>'
+                          '<item id="nav" href="nav.xhtml" media-type="application/xhtml+xml" properties="nav"/>'
+                          '<item id="picture" href="art/pixel.png" media-type="image/png"/>') if number == 0 else ''
+        extra_spine = '<itemref idref="second"/>' if number == 0 else ''
+        archive.writestr("OEBPS/content.opf", f'<package><metadata><title>{title}</title><creator>{author}</creator><date>2026</date></metadata><manifest><item id="chapter" href="chapter.xhtml" media-type="application/xhtml+xml"/>{extra_manifest}</manifest><spine><itemref idref="chapter"/>{extra_spine}</spine></package>')
+        extra_markup = ''
+        if number == 0:
+            archive.writestr("OEBPS/nav.xhtml", '<html><body><nav epub:type="toc"><ol><li><a href="chapter.xhtml">Observation</a></li><li><a href="text/second%20chapter.xhtml#arrivals">Small discoveries</a></li></ol></nav></body></html>')
+            archive.writestr("OEBPS/text/second chapter.xhtml", '<html><body><h1 id="arrivals">Small discoveries</h1><p>A second chapter to test crossing a chapter boundary.</p></body></html>')
+            archive.writestr("OEBPS/art/pixel.png", base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII='))
+            sections = ''.join(f'<p>Entry {index}. ' + 'A small observation from the original reading fixture. ' * 5 + '</p>' for index in range(1, 35))
+            extra_markup = ('<p><a href="text/second%20chapter.xhtml#arrivals">Jump to Small discoveries</a></p>'
+                            '<img src="art/pixel.png" width="1" height="1" alt="A synthetic illustration"/>'
+                            '<img src="https://example.invalid/reader-fixture.png" alt="External fixture"/>'
+                            '<script>/* This source must stay inert. */</script>' + sections)
+        archive.writestr("OEBPS/chapter.xhtml", f'<html xmlns="http://www.w3.org/1999/xhtml"><body><h1>{title}</h1><p>Original synthetic test fixture {number}.</p>{extra_markup}</body></html>')
 
 for directory, _, files in os.walk(root):
     os.chmod(directory, 0o755)

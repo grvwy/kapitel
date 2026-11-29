@@ -1,4 +1,25 @@
-# Local validation — 2026-10-27
+# Local validation
+
+## Mobile and EPUB update — 2026-11-29
+
+Validation used the Docker test stack with synthetic books and its own state
+volume.
+
+| Check | Result |
+| --- | --- |
+| Rust formatting, strict Clippy and tests | Passed, 16 tests |
+| Dependency audit | Passed, 314 locked packages |
+| Chromium and WebKit | Passed at desktop and mobile viewport sizes, including 320 × 600 |
+| Initial HTML, CSS and JavaScript | 16,927 bytes gzip |
+| Server resident memory with 1,000 indexed books | 35,580 KiB |
+
+The browser run covered audio controls and book actions in the phone viewport,
+EPUB page turns and chapter selection, resume across viewport widths, handoff
+between sessions and saving after reconnecting. The migration test opened a
+schema 1 database and verified that the saved listening position still worked.
+Real iPhone/Safari validation remains pending in the [acceptance checklist](acceptance.md).
+
+## Previous run — 2026-10-27
 
 All builds and tests ran in Docker on Linux amd64, using original synthetic
 media. No real library, production database or deployed service was changed.

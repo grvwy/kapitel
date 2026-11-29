@@ -2,10 +2,12 @@
 
 pub mod auth;
 pub mod books;
+pub mod epub;
 pub mod index;
 pub mod media;
 pub mod metadata;
 pub mod playback;
+mod reading;
 mod sessions;
 pub mod telemetry;
 
@@ -146,6 +148,7 @@ pub struct AppState {
     pub scan_status: Arc<Mutex<ScanStatus>>,
     pub login_attempts: Arc<Mutex<HashMap<String, Vec<Instant>>>>,
     pub password_work: Arc<tokio::sync::Semaphore>,
+    pub ebook_work: Arc<tokio::sync::Semaphore>,
     pub dummy_password_hash: Arc<String>,
 }
 
@@ -169,26 +172,30 @@ pub async fn initialize(config: Config) -> anyhow::Result<AppState> {
         .max_connections(4)
         .connect_with(options)
         .await?;
+    let mut transaction = database.begin_with("BEGIN IMMEDIATE").await?;
     let has_schema: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version')",
     )
-    .fetch_one(&database)
+    .fetch_one(&mut *transaction)
     .await?;
-    if has_schema {
-        let version: i64 = sqlx::query_scalar("SELECT version FROM schema_version")
-            .fetch_one(&database)
-            .await?;
-        anyhow::ensure!(
-            version == 1,
-            "Unsupported database schema; use the matching Kapitel version"
-        );
-    } else {
-        let mut transaction = database.begin().await?;
+    if !has_schema {
         sqlx::raw_sql(include_str!("schema.sql"))
             .execute(&mut *transaction)
             .await?;
-        transaction.commit().await?;
     }
+    let version: i64 = sqlx::query_scalar("SELECT version FROM schema_version")
+        .fetch_one(&mut *transaction)
+        .await?;
+    match version {
+        1 => {
+            sqlx::raw_sql(include_str!("schema-2.sql"))
+                .execute(&mut *transaction)
+                .await?;
+        }
+        2 => {}
+        _ => anyhow::bail!("Unsupported database schema; use the matching Kapitel version"),
+    }
+    transaction.commit().await?;
     let dummy_password_hash = auth::hash_password(&uuid::Uuid::new_v4().to_string())?;
     Ok(AppState {
         telemetry: None,
@@ -198,6 +205,7 @@ pub async fn initialize(config: Config) -> anyhow::Result<AppState> {
         scan_status: Arc::default(),
         login_attempts: Arc::default(),
         password_work: Arc::new(tokio::sync::Semaphore::new(2)),
+        ebook_work: Arc::new(tokio::sync::Semaphore::new(2)),
         dummy_password_hash: Arc::new(dummy_password_hash),
     })
 }
@@ -239,6 +247,15 @@ pub async fn router(state: AppState) -> anyhow::Result<Router> {
             }),
         )
         .route(
+            "/reader.js",
+            get(|| async {
+                asset(
+                    "text/javascript; charset=utf-8",
+                    include_bytes!("../web/reader.js"),
+                )
+            }),
+        )
+        .route(
             "/style.css",
             get(|| async {
                 asset(
@@ -266,6 +283,19 @@ pub async fn router(state: AppState) -> anyhow::Result<Router> {
         .route(
             "/api/playback-sessions/{playback_session_id}/position",
             axum::routing::put(playback::save),
+        )
+        .route(
+            "/api/epubs/{media_file_id}/reading-sessions",
+            post(reading::start),
+        )
+        .route(
+            "/api/epubs/{media_file_id}/chapters/{chapter_index}",
+            get(reading::chapter),
+        )
+        .route("/api/epubs/{media_file_id}/image", get(reading::image))
+        .route(
+            "/api/reading-sessions/{reading_session_id}/position",
+            axum::routing::put(reading::save),
         )
         .route(
             "/api/admin/profiles",

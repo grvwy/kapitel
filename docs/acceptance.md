@@ -14,6 +14,8 @@ does not establish iPhone background behavior.
 - Moves preserve identity and corrections. A missing root preserves the index.
 - Bad files do not block unrelated books; metadata limits are enforced.
 - Chromium/WebKit playback, navigation, resume and mobile layout checks pass.
+- Chromium/WebKit EPUB page turns, chapter selection, reading resume across
+  viewport sizes and stale-reader protection pass.
 - Initial HTML/CSS/JS stays below 100 KiB gzip, excluding covers.
 - Idle memory target: below 128 MiB with 1,000 synthetic books.
 - Dependency audit has no unreviewed vulnerabilities.
@@ -35,6 +37,8 @@ Record device, OS, browser version and date:
 - [ ] Force-close Safari: resume at the last acknowledged save.
 - [ ] Rename/move a book and verify identity and position after scanning.
 - [ ] Keyboard navigation, VoiceOver and 200% zoom remain usable.
+- [ ] On iPhone Safari, open an EPUB in portrait and landscape, turn pages,
+  change chapters and resume from the saved text after reopening.
 
 The release remains a preview until these pass. No real-device results have
 been claimed by the implementation agent.
