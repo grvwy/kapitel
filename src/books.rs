@@ -2,6 +2,7 @@ use crate::{
     AppError, AppState, Result,
     auth::{require_admin, require_profile},
     playback::Position,
+    reading,
 };
 use axum::{
     Json,
@@ -26,6 +27,9 @@ pub struct Book {
     pub has_ebook: bool,
     pub available: bool,
     pub has_cover: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[sqlx(default)]
+    pub recent_activity: Option<String>,
     #[serde(skip)]
     pub metadata_overrides: String,
 }
@@ -73,40 +77,52 @@ pub async fn list(
         return Err(AppError::bad("Unknown media filter"));
     }
     let recent = query.sort.as_deref() == Some("recent");
-    let filter = "WHERE (instr(lower(COALESCE(json_extract(b.metadata_overrides,'$.title'),b.title)),lower(?))>0 OR instr(lower(COALESCE(json_extract(b.metadata_overrides,'$.author'),b.author)),lower(?))>0) AND (?='' OR (?='audio' AND b.has_audio=1) OR (?='ebook' AND b.has_ebook=1)) AND (?=0 OR p.updated_at IS NOT NULL)";
-    let order = if recent {
-        "p.updated_at DESC,b.id"
+    let filter = "WHERE (instr(lower(COALESCE(json_extract(b.metadata_overrides,'$.title'),b.title)),lower(?))>0 OR instr(lower(COALESCE(json_extract(b.metadata_overrides,'$.author'),b.author)),lower(?))>0) AND (?='' OR (?='audio' AND b.has_audio=1) OR (?='ebook' AND b.has_ebook=1))";
+    let (activity_column, joins, recent_filter, order) = if recent {
+        (
+            ",CASE WHEN COALESCE(r.updated_at,0)>=COALESCE(p.updated_at,0) THEN 'reading' ELSE 'listening' END AS recent_activity",
+            "LEFT JOIN playback_positions p ON p.book_id=b.id AND p.profile_id=? LEFT JOIN (SELECT m.book_id,MAX(r.updated_at) AS updated_at FROM reading_positions r JOIN media_files m ON m.id=r.media_file_id WHERE r.profile_id=? GROUP BY m.book_id) r ON r.book_id=b.id",
+            "AND (p.updated_at IS NOT NULL OR r.updated_at IS NOT NULL)",
+            "MAX(COALESCE(p.updated_at,0),COALESCE(r.updated_at,0)) DESC,b.id",
+        )
     } else {
-        "COALESCE(json_extract(b.metadata_overrides,'$.title'),b.title) COLLATE NOCASE,b.id"
+        (
+            "",
+            "",
+            "",
+            "COALESCE(json_extract(b.metadata_overrides,'$.title'),b.title) COLLATE NOCASE,b.id",
+        )
     };
     let sql = format!(
-        "SELECT {BOOK_COLUMNS} FROM books b LEFT JOIN playback_positions p ON p.book_id=b.id AND p.profile_id=? {filter} ORDER BY {order} LIMIT ? OFFSET ?"
+        "SELECT {BOOK_COLUMNS}{activity_column} FROM books b {joins} {filter} {recent_filter} ORDER BY {order} LIMIT ? OFFSET ?"
     );
     // Only static column/filter/order fragments are interpolated. Every user
     // value is a bound parameter, including pagination and the profile ID.
-    let books: Vec<Book> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
-        .bind(&profile.id)
+    let mut books_query = sqlx::query_as(sqlx::AssertSqlSafe(sql));
+    if recent {
+        books_query = books_query.bind(&profile.id).bind(&profile.id);
+    }
+    let books: Vec<Book> = books_query
         .bind(&search)
         .bind(&search)
         .bind(&kind)
         .bind(&kind)
         .bind(&kind)
-        .bind(recent)
         .bind(query.limit.unwrap_or(50).clamp(1, 50))
         .bind(query.offset.unwrap_or(0))
         .fetch_all(&state.database)
         .await?;
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM books b LEFT JOIN playback_positions p ON p.book_id=b.id AND p.profile_id=? {filter}"
-    );
-    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql))
-        .bind(&profile.id)
+    let count_sql = format!("SELECT COUNT(*) FROM books b {joins} {filter} {recent_filter}");
+    let mut count_query = sqlx::query_scalar(sqlx::AssertSqlSafe(count_sql));
+    if recent {
+        count_query = count_query.bind(&profile.id).bind(&profile.id);
+    }
+    let total: i64 = count_query
         .bind(&search)
         .bind(&search)
         .bind(&kind)
         .bind(&kind)
         .bind(&kind)
-        .bind(recent)
         .fetch_one(&state.database)
         .await?;
     Ok(Json(
@@ -147,9 +163,12 @@ pub async fn detail(
             serde_json::from_str(&file.chapters_json).unwrap_or_else(|_| serde_json::json!([]));
     }
     let position: Option<Position> = sqlx::query_as("SELECT media_file_id,playback_position_seconds,updated_at FROM playback_positions WHERE profile_id=? AND book_id=?")
-        .bind(profile.id).bind(&book_id).fetch_optional(&state.database).await?;
+        .bind(&profile.id).bind(&book_id).fetch_optional(&state.database).await?;
+    let reading_positions: Vec<reading::Position> = sqlx::query_as(
+        "SELECT r.media_file_id,r.chapter_index,r.block_index,r.text_offset FROM reading_positions r JOIN media_files m ON m.id=r.media_file_id WHERE r.profile_id=? AND m.book_id=? ORDER BY r.updated_at DESC,r.media_file_id",
+    ).bind(&profile.id).bind(&book_id).fetch_all(&state.database).await?;
     Ok(Json(
-        serde_json::json!({"book":book.apply_overrides(),"files":files,"position":position}),
+        serde_json::json!({"book":book.apply_overrides(),"files":files,"position":position,"reading_positions":reading_positions}),
     ))
 }
 pub async fn cover(

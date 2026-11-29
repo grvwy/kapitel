@@ -42,6 +42,7 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
   }
   await first.screenshot({ path: `/results/${name}-library.png`, fullPage: true });
   await second.reload();
+  await second.locator('.book-card').first().waitFor();
   assert(await second.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Mobile library overflows');
   await second.screenshot({ path: `/results/${name}-mobile.png`, fullPage: true });
   const csrf = await first.evaluate(async () => (await (await fetch('/api/session')).json()).csrf_token);
@@ -50,6 +51,11 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
   const m4b = listing.books.find(book => book.title === 'A Field Guide to Elsewhere'); assert(m4b);
   const chapterData = await first.evaluate(async id => (await (await fetch(`/api/books/${id}`)).json()), m4b.id);
   assert.equal(chapterData.files[0].chapters.length, 2, 'M4B chapter metadata missing');
+  await second.setViewportSize({ width: 320, height: 600 });
+  const fitted = (page, selector) => page.locator(selector).evaluate(node => {
+    const rect = node.getBoundingClientRect();
+    return rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight;
+  });
   console.log(`${name}: starting MP3 and cross-device checks`);
   await first.bringToFront();
   await first.goto(`${base}/#book/${book.id}`);
@@ -62,9 +68,14 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
   await first.waitForFunction(async id => { const state = await (await fetch(`/api/books/${id}`)).json(); return Math.abs(state.position?.playback_position_seconds - 9.25) < 0.1; }, book.id);
   await second.bringToFront();
   await second.goto(`${base}/#book/${book.id}`);
+  assert(await fitted(second, '.book-actions'), 'Mobile book actions start below the fold');
   await second.getByRole('button', { name: 'Resume listening' }).click();
   await second.locator('.listening').waitFor();
   await second.waitForFunction(() => document.querySelector('#audio').readyState >= 1);
+  assert(await fitted(second, '.listening-controls'), 'Mobile listening controls start below the fold');
+  assert(await second.locator('.listening-controls button').evaluateAll(buttons => buttons.every((button, index) =>
+    index === 0 || button.getBoundingClientRect().left >= buttons[index - 1].getBoundingClientRect().right
+  )), 'Mobile listening controls overlap');
   assert(Math.abs(await second.locator('#audio').evaluate(audio => audio.currentTime) - 9.25) < 1, 'Cross-device resume mismatch');
   await second.evaluate(() => { const audio = document.querySelector('#audio'); audio.pause(); audio.currentTime = 3.5; });
   await second.waitForFunction(async id => { const state = await (await fetch(`/api/books/${id}`)).json(); return Math.abs(state.position?.playback_position_seconds - 3.5) < 0.1; }, book.id);
@@ -99,10 +110,67 @@ for (const [name, engine] of Object.entries({ chromium, webkit })) {
   await second.waitForFunction(() => Math.abs(document.querySelector('#audio').currentTime - 12) < 0.2);
   await second.getByRole('button', { name: 'Previous chapter', exact: true }).click();
   await second.waitForFunction(() => document.querySelector('#audio').currentTime < 0.2);
+  console.log(`${name}: starting EPUB checks`);
+  const ebook = listing.books.find(book => book.title === 'The Art of Noticing'); assert(ebook);
+  await first.goto(`${base}/#book/${ebook.id}`);
+  await first.getByRole('link', { name: 'Read EPUB' }).click();
+  const chapter = first.locator('.reader-text');
+  await chapter.getByText('Original synthetic test fixture 0.').waitFor();
+  await first.waitForFunction(() => {
+    const image = document.querySelector('.reader-text img[alt="A synthetic illustration"]');
+    return image?.complete && image.naturalWidth > 0;
+  });
+  assert.equal(await chapter.locator('script, img[src^="https:"]').count(), 0);
+  assert.equal(await first.getByLabel('Chapter', { exact: true }).locator('option').last().textContent(), 'Small discoveries');
+  assert.equal(await first.getByRole('button', { name: 'Previous page' }).isDisabled(), true);
+  await first.getByRole('button', { name: 'Next page' }).click();
+  await first.waitForFunction(async id => {
+    const book = await (await fetch(`/api/books/${id}`)).json();
+    return book.reading_positions[0]?.chapter_index === 0 && book.reading_positions[0]?.block_index > 0;
+  }, ebook.id);
+  const savedReadingPosition = async page => page.evaluate(async id => {
+    const book = await (await fetch(`/api/books/${id}`)).json();
+    return book.reading_positions[0];
+  }, ebook.id);
+  const desktopPosition = await savedReadingPosition(first);
+  await second.goto(`${base}/#book/${ebook.id}`);
+  await second.getByRole('link', { name: 'Resume reading' }).click();
+  await second.locator('.reader-text').getByText('Original synthetic test fixture 0.').waitFor();
+  assert(await second.locator('.reader-scroll').evaluate(node => node.scrollTop > 100), 'Mobile did not resume inside the chapter');
+  assert.deepEqual(await savedReadingPosition(second), desktopPosition, 'Opening at another width changed the saved place');
+  assert(await fitted(second, '.reader-footer'), 'Mobile page controls are out of frame');
+  assert(await second.locator('#notice').isHidden(), 'A previous view left a notice over the reader');
+  assert(await second.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'Mobile reader overflows');
+  await second.screenshot({ path: `/results/${name}-reader.png` });
+  await mobile.setOffline(true);
+  await second.getByRole('button', { name: 'Next page' }).click();
+  await second.getByText('Reading place not synced', { exact: true }).waitFor();
+  assert.deepEqual(await savedReadingPosition(first), desktopPosition);
+  await mobile.setOffline(false);
+  await second.waitForFunction(() => document.querySelector('.reader-status')?.textContent === 'Saved');
+  assert((await savedReadingPosition(second)).block_index > desktopPosition.block_index);
+  await second.getByLabel('Chapter', { exact: true }).selectOption('1');
+  await second.locator('.reader-text').getByRole('heading', { name: 'Small discoveries' }).waitFor();
+  await second.waitForFunction(async id => {
+    const book = await (await fetch(`/api/books/${id}`)).json();
+    return book.reading_positions[0]?.chapter_index === 1;
+  }, ebook.id);
+  await first.getByRole('button', { name: 'Next page' }).click();
+  await first.getByText('Reading moved', { exact: true }).waitFor();
+  assert.equal((await savedReadingPosition(second)).chapter_index, 1);
+  await second.getByRole('button', { name: 'Previous page' }).click();
+  await second.locator('.reader-text').getByText('Original synthetic test fixture 0.').waitFor();
+  assert(await second.locator('.reader-scroll').evaluate(node => node.scrollTop > 100), 'Previous page should open the previous chapter at its end');
+  await second.getByRole('button', { name: 'Next page' }).click();
+  await second.locator('.reader-text').getByRole('heading', { name: 'Small discoveries' }).waitFor();
+  await second.locator('.reader-back').click();
+  await second.getByRole('link', { name: 'Resume reading' }).waitFor();
+  await second.locator('nav').getByRole('link', { name: 'Library', exact: true }).click();
+  await second.locator('.continue-card').filter({ hasText: ebook.title }).getByText('Read →').waitFor();
   const blocked = await desktop.request.post(`${base}/api/admin/scan`, { headers: { Origin: 'https://evil.example', 'X-CSRF-Token': csrf } });
   assert.equal(blocked.status(), 403);
   assert.deepEqual(errors, [], `${name} JavaScript errors`);
-  console.log(`${name}: catalog, MP3/M4B, chapters, handoff, rewind, stale-tab protection, network recovery, speed, timer, navigation and layout passed`);
+  console.log(`${name}: catalog, MP3/M4B, EPUB, handoff, rewind, stale-tab protection, network recovery, and mobile layout passed`);
   } catch (error) {
     for (const [label, page] of [['desktop', first], ['mobile', second]]) {
       await page.screenshot({ path: `/results/${name}-${label}-failure.png`, fullPage: true }).catch(() => {});

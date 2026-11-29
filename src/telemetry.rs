@@ -130,6 +130,8 @@ pub async fn request(State(state): State<AppState>, request: Request, next: Next
     // Successful progress saves, range requests and cover loads are high-volume noise.
     let routine = route.as_str().ends_with("/position")
         || route.as_str().starts_with("/api/media/")
+        || (route.as_str().starts_with("/api/epubs/")
+            && !route.as_str().ends_with("/reading-sessions"))
         || route.as_str().ends_with("/cover");
     if routine && response.status().is_success() {
         return response;

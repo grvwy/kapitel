@@ -2,8 +2,8 @@
 
 Your library. Your place.
 
-A small, self-hosted audiobook player written in Rust. Listen in your browser,
-pause, and continue on another device. Your media stays yours: Kapitel only
+A small, self-hosted audiobook player and EPUB reader written in Rust. Listen
+or read in your browser and continue on another device. Kapitel only
 reads your library and keeps its database in a separate volume.
 
 **v0.1 development preview.** Real iPhone/Safari validation remains a release
@@ -50,8 +50,8 @@ grouped in v0.1. Audio and ebooks in one book directory share a book page.
 
 - Audio: MP3 and AAC in M4A/M4B, including chapter metadata. Original audio
   streams to the browser with byte ranges; there is no transcoding.
-- Ebooks: EPUB metadata/covers; PDF/AZW3 identification and local OPF metadata.
-  Catalog only: the ebook reader is deferred.
+- Read reflowable EPUBs in the browser. PDF and AZW3 entries remain
+  catalog-only and can use local OPF metadata.
 - Metadata: your corrections override OPF, embedded tags, then directory/file
   names. Unknown authors remain unknown.
 - Covers: local JPEG/PNG/WebP and embedded artwork become bounded thumbnails.
@@ -85,6 +85,23 @@ the last acknowledged save. There is no offline library in v0.1.
 
 Lock-screen controls depend on browser support. Sleep timers are best effort
 under background restrictions and require real-device validation before release.
+
+## Reading EPUBs
+
+Open a book and choose **Read EPUB** or **Resume reading**. Scroll through the
+chapter, use **Previous** and **Next** to turn a screen at a time, or choose
+a chapter from the menu. Left and right arrows and Page Up and Page Down
+also work when the book text has focus. Reaching the end of a chapter and
+turning forward opens the next chapter.
+
+Kapitel saves your place in the text as you read, so it can resume on screens
+with different widths. Reading and listening have separate progress and both
+appear in **Continue**. Opening the same EPUB on another device takes over
+its reading session. **Saved** confirms the server received your place.
+
+The reader uses its own text layout and displays local raster illustrations.
+DRM-protected and fixed-layout publications are outside the supported reading
+scope. The reader needs a connection to load chapters.
 
 ## Remote access
 
@@ -147,10 +164,10 @@ Exported fields are deliberately small: service name/version, generated trace/sp
 IDs and timestamps, HTTP method, **route templates** and response status, plus
 scan success, book/issue counts and duration. Traces help distinguish failed login,
 library API errors and conflicting playback saves. Successful progress saves,
-media/cover transfers, static assets and health checks are omitted. Each index pass
+  audio, EPUB chapter, illustration and cover transfers, static assets and health checks are omitted. Each index pass
 produces one scan span. No request/response bodies, cookies, headers, IP addresses,
 usernames, book IDs/titles, searches, filenames or listening positions are collected.
-Application logs are not forwarded. Profile CLI commands and metadata workers do
+Application logs are not forwarded. Profile CLI commands and media workers do
 not initialize telemetry.
 
 The [OpenTelemetry Rust exporter](https://docs.rs/opentelemetry-otlp/0.33.1/opentelemetry_otlp/)
@@ -164,13 +181,14 @@ seconds. Telemetry is best effort, not an audit trail.
 
 Back up media separately. Stop Kapitel and copy the **complete `/data` volume**,
 including SQLite WAL files. Restart after the copy completes. The backup
-contains account hashes, sessions and listening history; treat it as private.
+contains account hashes, sessions and reading and listening history; treat it as private.
 Never copy only the main SQLite file while a running database has a WAL.
 
 To restore, stop Kapitel, restore the complete volume with the same owner, and
 start the same application version. Check login, books and positions before
-upgrading. Schema checks reject incompatible versions. v0.1 creates schema 1;
-retain a pre-upgrade backup before future schema migrations.
+upgrading. This version upgrades schema 1 to schema 2 on startup and preserves
+existing profiles and listening positions. Retain a pre-upgrade backup for
+rollback to a build that uses schema 1.
 
 ```sh
 docker compose run --rm kapitel user reset owner
@@ -195,9 +213,10 @@ The browser script also indexes 1,000 synthetic books, reports API timings and
 checks resident memory against 128 MiB. It removes its containers and volumes
 on exit; screenshots remain in the ignored `test-results/` directory.
 
-One crate contains accounts, books, indexing, metadata, streaming and playback.
-Plain ES modules are embedded in the binary. Metadata extraction uses a
-short-lived copy of the binary with memory, CPU, output and wall-time limits.
+One crate contains accounts, books, indexing, metadata, streaming, playback and
+reading. Plain ES modules are embedded in the binary. Metadata extraction and
+EPUB parsing run in short-lived workers with memory, CPU, output and wall-time
+limits.
 Application code forbids unsafe Rust; dependencies must still be kept updated.
 
 CI checks pull requests. Main commits publish `sha-<full-commit>` preview images;

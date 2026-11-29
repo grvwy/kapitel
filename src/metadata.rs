@@ -202,12 +202,12 @@ pub fn inspect(mut file: File, extension: &str) -> anyhow::Result<Metadata> {
     Ok(metadata)
 }
 
-fn read_limited(reader: impl Read, limit: u64) -> anyhow::Result<Vec<u8>> {
+pub(crate) fn read_limited(reader: impl Read, limit: u64) -> anyhow::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     reader.take(limit + 1).read_to_end(&mut bytes)?;
     ensure!(
         bytes.len() as u64 <= limit,
-        "Metadata exceeds the size limit"
+        "File entry exceeds the size limit"
     );
     Ok(bytes)
 }
@@ -277,7 +277,7 @@ pub fn opf(bytes: &[u8]) -> anyhow::Result<Metadata> {
     Ok(metadata)
 }
 
-fn epub(file: File) -> anyhow::Result<Metadata> {
+pub(crate) fn epub_package(file: File) -> anyhow::Result<(zip::ZipArchive<File>, String, Vec<u8>)> {
     let mut archive = zip::ZipArchive::new(file)?;
     ensure!(archive.len() <= 4096, "EPUB contains too many entries");
     let container = read_limited(
@@ -295,7 +295,7 @@ fn epub(file: File) -> anyhow::Result<Metadata> {
                 for attr in element.attributes() {
                     let attr = attr?;
                     if attr.key.as_ref() == "full-path" {
-                        package_path = Some(
+                        package_path.get_or_insert(
                             attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)?
                                 .to_string(),
                         );
@@ -314,6 +314,11 @@ fn epub(file: File) -> anyhow::Result<Metadata> {
         "Invalid EPUB package path"
     );
     let package = read_limited(archive.by_name(&package_path)?, MAX_METADATA_BYTES)?;
+    Ok((archive, package_path, package))
+}
+
+fn epub(file: File) -> anyhow::Result<Metadata> {
+    let (mut archive, package_path, package) = epub_package(file)?;
     let mut metadata = opf(&package)?;
     let mut reader = quick_xml::Reader::from_reader(package.as_slice());
     let mut cover_path = None;
